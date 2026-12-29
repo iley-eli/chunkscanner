@@ -3,8 +3,11 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import {
   detectFindings,
+  discoverPageChunks,
+  extractPageChunkPaths,
   isAllowedScannerHost,
   isPublicScannerAddress,
+  normalizeScannerPageUrl,
   normalizeScannerHost,
   scanChunkBatch,
 } from './chunkScanner.js';
@@ -92,12 +95,53 @@ test('validates host syntax and allows any host unless an exact allowlist is con
   assert.equal(isAllowedScannerHost('http://10.200.56.80:8091', '10.200.56.80:80'), false);
 });
 
+test('validates page URLs and extracts safe same-origin Next.js script chunks', () => {
+  const pageUrl = 'https://example.com/account?page=1';
+  assert.equal(normalizeScannerPageUrl(pageUrl), pageUrl);
+  assert.throws(() => normalizeScannerPageUrl('ftp://example.com/page'), /valid HTTP/);
+  assert.throws(() => normalizeScannerPageUrl('https://user:pass@example.com/page'), /without credentials/);
+  assert.deepEqual(extractPageChunkPaths([
+    '<script src="/_next/static/chunks/main.js"></script>',
+    '<link rel="modulepreload" href="/_next/static/chunks/app/page.js">',
+    '<script src="https://cdn.example.net/_next/static/chunks/vendor.js"></script>',
+    '<script>self.__next_f.push(["/_next/static/chunks/rsc.js"])</script>',
+    '<script src="/_next/static/chunks/%2e%2e/secret.js"></script>',
+  ].join(''), pageUrl), [
+    '/_next/static/chunks/main.js',
+    '/_next/static/chunks/app/page.js',
+    '/_next/static/chunks/rsc.js',
+  ]);
+});
+
 test('only permits globally routable addresses for hosted scans', () => {
   for (const address of ['127.0.0.1', '10.0.0.1', '172.16.0.1', '192.168.1.1', '169.254.169.254', '::1', 'fc00::1']) {
     assert.equal(isPublicScannerAddress(address), false, `${address} should be blocked`);
   }
   for (const address of ['8.8.8.8', '2606:4700:4700::1111']) {
     assert.equal(isPublicScannerAddress(address), true, `${address} should be allowed`);
+  }
+});
+
+test('fetches a page and discovers its exposed chunks', async () => {
+  const server = createServer((request, response) => {
+    if (request.url === '/dashboard') {
+      response.writeHead(200, { 'content-type': 'text/html' });
+      response.end('<script src="/_next/static/chunks/main.js"></script>');
+    } else {
+      response.writeHead(404);
+      response.end();
+    }
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const pageUrl = `http://127.0.0.1:${server.address().port}/dashboard`;
+    assert.deepEqual(await discoverPageChunks(pageUrl), {
+      origin: `http://127.0.0.1:${server.address().port}`,
+      paths: ['/_next/static/chunks/main.js'],
+      limitReached: false,
+    });
+  } finally {
+    await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
   }
 });
 

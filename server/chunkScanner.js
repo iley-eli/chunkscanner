@@ -6,6 +6,7 @@ import http from 'node:http';
 import https from 'node:https';
 
 const MAX_FILE_BYTES = 10 * 1024 * 1024;
+const MAX_DISCOVERED_CHUNKS = 500;
 const FILE_TIMEOUT_MS = 15_000;
 
 const escapeRegex = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -115,6 +116,76 @@ export function normalizeScannerHost(input) {
   return url.origin;
 }
 
+export function normalizeScannerPageUrl(input) {
+  let url;
+  try {
+    url = new URL(input);
+  } catch {
+    throw new Error('Enter a valid HTTP(S) page URL.');
+  }
+  if (!['http:', 'https:'].includes(url.protocol) || !url.hostname
+    || url.username || url.password || url.hash) {
+    throw new Error('Enter a valid HTTP(S) page URL without credentials or a fragment.');
+  }
+  return url.href;
+}
+
+function readHtmlAttribute(tag, name) {
+  const match = tag.match(new RegExp(`(?:^|\\s)${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, 'i'));
+  return match?.[1] ?? match?.[2] ?? match?.[3] ?? '';
+}
+
+export function extractPageChunkPaths(source, pageUrl) {
+  if (typeof source !== 'string' || !source) return [];
+  const baseUrl = new URL(pageUrl);
+  const found = new Set();
+  const addAsset = (rawUrl) => {
+    const cleanUrl = rawUrl.replace(/&amp;/gi, '&');
+    const rawUrlPath = cleanUrl.split(/[?#]/, 1)[0];
+    let rawPath = rawUrlPath;
+    if (/^(?:https?:)?\/\//i.test(rawUrlPath)) {
+      const authorityEnd = rawUrlPath.indexOf('//') + 2;
+      const pathStart = rawUrlPath.indexOf('/', authorityEnd);
+      rawPath = pathStart < 0 ? '/' : rawUrlPath.slice(pathStart);
+    }
+    let decodedPath;
+    try {
+      decodedPath = decodeURIComponent(rawPath);
+    } catch {
+      return;
+    }
+    if (decodedPath.includes('\\') || decodedPath.includes('//')
+      || decodedPath.split('/').some((segment) => segment === '.' || segment === '..')) {
+      return;
+    }
+    let assetUrl;
+    try {
+      assetUrl = new URL(cleanUrl, baseUrl);
+    } catch {
+      return;
+    }
+    if (assetUrl.origin === baseUrl.origin && isSafeChunkPath(assetUrl.pathname)) {
+      found.add(assetUrl.pathname);
+    }
+  };
+  const referencedAssets = source.matchAll(/(?:https?:\/\/[^/"'\\\s<>]+)?\/_next\/static\/[^"'\\\s<>]*?\.js(?=$|[?#"'\\\s<>])/g);
+  for (const [assetUrl] of referencedAssets) addAsset(assetUrl);
+  const tags = source.matchAll(/<(script|link)\b[^>]*>/gi);
+  for (const [tag] of tags) {
+    const isScript = /^<script\b/i.test(tag);
+    const rawUrl = readHtmlAttribute(tag, isScript ? 'src' : 'href').replace(/&amp;/gi, '&');
+    if (!rawUrl) continue;
+    if (!isScript) {
+      const rel = readHtmlAttribute(tag, 'rel').toLowerCase().split(/\s+/);
+      const preloadScript = rel.includes('modulepreload')
+        || (rel.includes('preload') && readHtmlAttribute(tag, 'as').toLowerCase() === 'script');
+      if (!preloadScript) continue;
+    }
+    addAsset(rawUrl);
+  }
+  return [...found];
+}
+
 export function isAllowedScannerHost(origin, allowedHosts) {
   if (!String(allowedHosts || '').trim()) return true;
   const host = new URL(origin).host.toLowerCase();
@@ -214,6 +285,7 @@ async function timedFetch(url, options = {}) {
     const incoming = await new Promise((resolve, reject) => {
       const request = transport.request(parsedUrl, {
         method: options.method || 'GET',
+        headers: options.headers,
         signal: controller.signal,
         lookup: (_hostname, lookupOptions, callback) => {
           if (lookupOptions.all) callback(null, addresses);
@@ -246,6 +318,33 @@ async function timedFetch(url, options = {}) {
       throw new Error(options.parentSignal?.aborted ? 'Scan stopped.' : 'Request timed out after 15 seconds.');
     }
     throw new Error(`Unable to reach host: ${error.message}`);
+  }
+}
+
+export async function discoverPageChunks(pageUrl, signal) {
+  let request;
+  try {
+    request = await timedFetch(pageUrl, {
+      parentSignal: signal,
+      headers: { accept: 'text/html,application/xhtml+xml,text/x-component;q=0.9,*/*;q=0.8' },
+    });
+    if (request.response.status >= 300 && request.response.status < 400) {
+      await request.response.body?.cancel();
+      throw new Error('Page redirects are not followed. Use the final page URL.');
+    }
+    if (!request.response.ok) {
+      await request.response.body?.cancel();
+      throw new Error(`Page fetch failed with HTTP ${request.response.status}.`);
+    }
+    const source = await readLimitedBody(request.response, request.controller);
+    const paths = extractPageChunkPaths(source, pageUrl);
+    return {
+      origin: new URL(pageUrl).origin,
+      paths: paths.slice(0, MAX_DISCOVERED_CHUNKS),
+      limitReached: paths.length > MAX_DISCOVERED_CHUNKS,
+    };
+  } finally {
+    request?.release();
   }
 }
 

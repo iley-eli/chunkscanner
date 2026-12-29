@@ -1,11 +1,48 @@
 import 'dotenv/config';
 import express from 'express';
-import { isAllowedScannerHost, normalizeScannerHost, scanChunkBatch } from './chunkScanner.js';
+import {
+  discoverPageChunks,
+  isAllowedScannerHost,
+  normalizeScannerHost,
+  normalizeScannerPageUrl,
+  scanChunkBatch,
+} from './chunkScanner.js';
 import { isSafeChunkPath } from '../client/src/utils/chunkScanner.js';
 
 const app = express();
 app.disable('x-powered-by');
 app.use(express.json({ limit: '1mb' }));
+
+app.post('/api/tools/chunk-scanner/discover', async (req, res) => {
+  let pageUrl;
+  try {
+    pageUrl = normalizeScannerPageUrl(req.body?.url);
+  } catch (error) {
+    return res.status(400).json({ error: error.message });
+  }
+
+  const origin = new URL(pageUrl).origin;
+  const allowedHosts = process.env.CHUNK_SCANNER_ALLOWED_HOSTS;
+  if (!isAllowedScannerHost(origin, allowedHosts)) {
+    return res.status(403).json({ error: 'This host is not listed in CHUNK_SCANNER_ALLOWED_HOSTS.' });
+  }
+
+  const controller = new AbortController();
+  const closeResponse = () => {
+    if (!res.writableEnded) controller.abort();
+  };
+  res.on('close', closeResponse);
+  try {
+    const discovery = await discoverPageChunks(pageUrl, controller.signal);
+    if (!res.destroyed) res.json(discovery);
+  } catch (error) {
+    if (!res.destroyed) {
+      res.status(502).json({ error: error.message || 'Unable to discover page chunks.' });
+    }
+  } finally {
+    res.off('close', closeResponse);
+  }
+});
 
 app.post('/api/tools/chunk-scanner/scan', async (req, res, next) => {
   try {

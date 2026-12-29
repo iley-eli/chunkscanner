@@ -19,7 +19,13 @@ This folder is a self-contained copy of the VAPT tracker’s Chunk Scanner. It d
 
 4. Open the local URL printed by Vite (normally `http://localhost:5173`).
 
-No `.env` file is required. By default, the scanner accepts any host entered in the Host field. To restrict it, optionally set `CHUNK_SCANNER_ALLOWED_HOSTS` to comma-separated exact host[:port] entries.
+No `.env` file is required. By default, the scanner accepts any page URL or host you enter. To restrict it, optionally set `CHUNK_SCANNER_ALLOWED_HOSTS` to comma-separated exact host[:port] entries.
+
+## Scan a page
+
+Automatic discovery is the default: enter a page URL and choose **Scan all chunks**. The server fetches the page, extracts same-origin Next.js JavaScript links, then scans those chunks and any lazy chunks they reference. The page must be publicly accessible; redirects, login-protected pages, and chunks loaded only after browser interaction may not be discovered.
+
+To discover chunks yourself, switch to **Paste page data** and paste a captured Next.js page payload or chunk links, then enter the site host. This mode keeps the original manual workflow.
 
 ## Deploy to Vercel
 

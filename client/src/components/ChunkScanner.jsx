@@ -8,6 +8,8 @@ const PAGE_SIZE = 25;
 export default function ChunkScanner({ userId }) {
   const storageKey = `vapt:tool:chunk-scanner:${userId}`;
   const saved = useMemo(() => loadToolState(storageKey, {
+    inputMode: 'automatic',
+    pageUrl: '',
     payload: '',
     host: 'http://10.200.56.80:8091/',
     keywords: DEFAULT_SCANNER_KEYWORDS,
@@ -29,6 +31,8 @@ export default function ChunkScanner({ userId }) {
     search: '',
     page: 1,
   }), [storageKey]);
+  const [inputMode, setInputMode] = useState(saved.inputMode === 'manual' ? 'manual' : 'automatic');
+  const [pageUrl, setPageUrl] = useState(saved.pageUrl);
   const [payload, setPayload] = useState(saved.payload);
   const [host, setHost] = useState(saved.host);
   const [keywords, setKeywords] = useState(saved.keywords);
@@ -41,6 +45,7 @@ export default function ChunkScanner({ userId }) {
   const [failed, setFailed] = useState(saved.failed);
   const [discoveredCount, setDiscoveredCount] = useState(saved.discoveredCount);
   const [progress, setProgress] = useState(saved.progress);
+  const [discoveredPaths, setDiscoveredPaths] = useState([]);
   const [running, setRunning] = useState(false);
   const [limitReached, setLimitReached] = useState(saved.limitReached);
   const [message, setMessage] = useState(saved.message);
@@ -60,18 +65,28 @@ export default function ChunkScanner({ userId }) {
 
   useEffect(() => {
     saveToolState(storageKey, {
-      payload, host, keywords, keywordInput, wholeWord, caseSensitive,
+      inputMode, pageUrl, payload, host, keywords, keywordInput, wholeWord, caseSensitive,
       findings, errors, scanned, failed, discoveredCount, progress,
       limitReached, message, revealed: [...revealed], keywordFilter,
       severityFilter, chunkFilter, search, page,
     });
   }, [
-    storageKey, payload, host, keywords, keywordInput, wholeWord, caseSensitive,
+    storageKey, inputMode, pageUrl, payload, host, keywords, keywordInput, wholeWord, caseSensitive,
     findings, errors, scanned, failed, discoveredCount, progress,
     limitReached, message, revealed, keywordFilter, severityFilter, chunkFilter, search, page,
   ]);
 
-  const chunkPaths = useMemo(() => extractChunkPaths(payload), [payload]);
+  const pastedChunkPaths = useMemo(() => extractChunkPaths(payload), [payload]);
+  const chunkPaths = inputMode === 'automatic' ? discoveredPaths : pastedChunkPaths;
+  const displayOrigin = inputMode === 'automatic'
+    ? (() => {
+      try {
+        return new URL(pageUrl).origin;
+      } catch {
+        return '';
+      }
+    })()
+    : host.replace(/\/+$/, '');
   const allChunks = useMemo(() => [...new Set(findings.map((item) => item.chunk))].sort(), [findings]);
   const allPatterns = useMemo(() => [...new Set(findings.map((item) => item.pattern))].sort(), [findings]);
   const filteredFindings = useMemo(() => findings.filter((item) => {
@@ -116,25 +131,42 @@ export default function ChunkScanner({ userId }) {
   };
 
   const scanAll = async () => {
-    if (!payload.trim()) {
-      setMessage('Paste or upload the page’s RSC payload before scanning.');
-      return;
-    }
-    if (!chunkPaths.length) {
-      setMessage('No /_next/static/chunks/*.js paths were found in the pasted page data.');
-      return;
-    }
     let origin;
-    try {
-      const parsed = new URL(host);
-      if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password
-        || (parsed.pathname !== '/' && parsed.pathname) || parsed.search || parsed.hash) {
-        throw new Error();
+    let pageUrlToScan = '';
+    let initialPaths = [];
+    if (inputMode === 'automatic') {
+      try {
+        const parsed = new URL(pageUrl);
+        if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password || parsed.hash) {
+          throw new Error();
+        }
+        pageUrlToScan = parsed.href;
+        origin = parsed.origin;
+      } catch {
+        setMessage('Enter a valid HTTP(S) page URL without credentials or a fragment.');
+        return;
       }
-      origin = parsed.origin;
-    } catch {
-      setMessage('Enter a valid HTTP(S) host URL without credentials, a path, or query parameters.');
-      return;
+    } else {
+      if (!payload.trim()) {
+        setMessage('Paste or upload the page data or chunk links before scanning.');
+        return;
+      }
+      initialPaths = pastedChunkPaths;
+      if (!initialPaths.length) {
+        setMessage('No /_next/static/chunks/*.js paths were found in the pasted data.');
+        return;
+      }
+      try {
+        const parsed = new URL(host);
+        if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password
+          || (parsed.pathname !== '/' && parsed.pathname) || parsed.search || parsed.hash) {
+          throw new Error();
+        }
+        origin = parsed.origin;
+      } catch {
+        setMessage('Enter a valid HTTP(S) host URL without credentials, a path, or query parameters.');
+        return;
+      }
     }
 
     stopRef.current = false;
@@ -147,14 +179,47 @@ export default function ChunkScanner({ userId }) {
     setDiscoveredCount(0);
     setLimitReached(false);
     setProgress({ done: 0, total: 0 });
+    setDiscoveredPaths(inputMode === 'manual' ? initialPaths : []);
     setRevealed(new Set());
-    setMessage('');
+    setMessage(inputMode === 'automatic' ? 'Discovering exposed chunk links…' : '');
     setPage(1);
+
+    let discoveryLimitReached = false;
+    if (inputMode === 'automatic') {
+      try {
+        const discovery = await api.discoverChunkPaths({
+          url: pageUrlToScan,
+          signal: abortRef.current.signal,
+        });
+        if (stopRef.current) {
+          abortRef.current = null;
+          return;
+        }
+        origin = discovery.origin;
+        initialPaths = discovery.paths;
+        discoveryLimitReached = discovery.limitReached;
+        setDiscoveredPaths(initialPaths);
+        setDiscoveredCount(initialPaths.length);
+        if (!initialPaths.length) {
+          setMessage('No exposed Next.js JavaScript chunks were found. Try paste mode if you have the page data.');
+          setRunning(false);
+          abortRef.current = null;
+          return;
+        }
+      } catch (error) {
+        if (!stopRef.current) {
+          setMessage(error.message || 'Page chunk discovery failed.');
+          setRunning(false);
+        }
+        abortRef.current = null;
+        return;
+      }
+    }
 
     const pending = [];
     const scheduled = new Set();
     const discovered = new Set();
-    let hitLimit = false;
+    let hitLimit = discoveryLimitReached;
     const addPath = (path) => {
       if (!path.startsWith('/_next/static/') || path.includes('..')) return;
       const url = `${origin.replace(/\/+$/, '')}/${path.replace(/^\/+/, '')}`;
@@ -167,10 +232,11 @@ export default function ChunkScanner({ userId }) {
       scheduled.add(url);
       pending.push(path);
     };
-    chunkPaths.forEach(addPath);
+    initialPaths.forEach(addPath);
     setDiscoveredCount(discovered.size);
     setLimitReached(hitLimit);
     setProgress({ done: 0, total: scheduled.size });
+    setMessage('');
 
     let done = 0;
     let successCount = 0;
@@ -240,24 +306,43 @@ export default function ChunkScanner({ userId }) {
             <p className="muted">Check your application’s JavaScript chunks for exposed secrets and internal references.</p>
           </div>
         </div>
-        <div className="scanner-fields">
-          <label className="field">
-            <span>Host</span>
-            <input className="input" value={host} onChange={(event) => setHost(event.target.value)} placeholder="http://10.200.56.80:8091/" />
+        <div className="scanner-options scanner-mode-options" role="radiogroup" aria-label="Chunk discovery mode">
+          <label>
+            <input type="radio" name="chunk-discovery-mode" checked={inputMode === 'automatic'} onChange={() => setInputMode('automatic')} />
+            Automatic discovery
           </label>
-          <div className="scanner-payload-field">
+          <label>
+            <input type="radio" name="chunk-discovery-mode" checked={inputMode === 'manual'} onChange={() => setInputMode('manual')} />
+            Paste page data
+          </label>
+        </div>
+        <div className={`scanner-fields${inputMode === 'automatic' ? ' scanner-fields-auto' : ''}`}>
+          {inputMode === 'automatic' ? (
             <label className="field">
-              <span>Page data <small>(Next.js RSC payload text, not JSON)</small></span>
-              <textarea className="input scanner-payload mono" value={payload} onChange={(event) => setPayload(event.target.value)} placeholder="Paste the captured page response body here." />
+              <span>Page URL</span>
+              <input className="input" value={pageUrl} onChange={(event) => { setPageUrl(event.target.value); setDiscoveredPaths([]); }} placeholder="https://example.com/page" />
+              <small className="muted">The server fetches this page and discovers its exposed Next.js chunks. The page must be publicly accessible.</small>
             </label>
-            <div className="scanner-upload-row">
-              <label className="btn">
-                Upload payload
-                <input type="file" accept=".txt,.html,.json,text/plain,text/html,application/json" onChange={uploadPayload} hidden />
+          ) : (
+            <>
+              <label className="field">
+                <span>Host</span>
+                <input className="input" value={host} onChange={(event) => setHost(event.target.value)} placeholder="https://example.com/" />
               </label>
-              <span className="muted">Files are read locally and are not saved.</span>
-            </div>
-          </div>
+              <div className="scanner-payload-field">
+                <label className="field">
+                  <span>Page data or chunk links <small>(Next.js RSC payload or URLs)</small></span>
+                  <textarea className="input scanner-payload mono" value={payload} onChange={(event) => setPayload(event.target.value)} placeholder="Paste the captured page response or chunk links here." />
+                </label>
+                <div className="scanner-upload-row">
+                  <label className="btn">
+                    Upload payload
+                    <input type="file" accept=".txt,.html,.json,text/plain,text/html,application/json" onChange={uploadPayload} hidden />
+                  </label>
+                </div>
+              </div>
+            </>
+          )}
         </div>
 
         <div className="scanner-keywords">
@@ -291,16 +376,16 @@ export default function ChunkScanner({ userId }) {
           {chunkPaths.length ? (
             <div className="scanner-chunk-list" aria-label="Extracted JavaScript chunk paths">
               {chunkPaths.map((path) => (
-                <code key={path}>{`${host.replace(/\/+$/, '')}/${path.replace(/^\/+/, '')}`}</code>
+                <code key={path}>{`${displayOrigin}${path}`}</code>
               ))}
             </div>
-          ) : <p className="muted">Paste page data to extract chunk paths.</p>}
+          ) : <p className="muted">{inputMode === 'automatic' ? 'Chunk links will appear here after discovery.' : 'Paste page data or chunk links to extract paths.'}</p>}
         </div>
 
         <div className="scanner-actions">
           <button type="button" className="btn primary" onClick={scanAll} disabled={running}>Scan all chunks</button>
           {running && <button type="button" className="btn danger" onClick={stopScan}>Stop</button>}
-          {message && <span className={message.startsWith('Scan complete') || message === 'Scan stopped.' ? 'muted' : 'scanner-error'} role="status">{message}</span>}
+          {message && <span className={running || message.startsWith('Scan complete') || message === 'Scan stopped.' ? 'muted' : 'scanner-error'} role="status">{message}</span>}
         </div>
         {(running || progress.done > 0) && (
           <div className="scanner-progress" aria-label="Scan progress">
@@ -367,7 +452,7 @@ export default function ChunkScanner({ userId }) {
                 })}
               </tbody>
             </table>
-          ) : <div className="empty">{findings.length ? 'No findings match these filters.' : 'No findings yet. Paste the page payload and scan its chunks.'}</div>}
+          ) : <div className="empty">{findings.length ? 'No findings match these filters.' : 'No findings yet. Enter a page URL or paste page data, then scan its chunks.'}</div>}
         </div>
         <div className="scanner-pagination">
           <span className="muted">Page {page} of {pageCount}</span>
